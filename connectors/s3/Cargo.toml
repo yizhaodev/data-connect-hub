@@ -28,5 +28,6 @@ serde = { workspace = true }
 parquet = { workspace = true }
 
 [dev-dependencies]
+arrow-flight = { workspace = true }
 serde_json = { workspace = true }
 test-support = { workspace = true }

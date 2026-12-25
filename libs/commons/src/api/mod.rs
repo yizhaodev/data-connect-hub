@@ -21,6 +21,9 @@ pub const X_DCH_ERROR: &str = "x-dch-error";
 /// X_DCH_ERROR value marking a ResourceExhausted status raised by the
 /// binary download size limit.
 pub const DCH_ERROR_RESPONSE_TOO_LARGE: &str = "response_too_large";
+/// X_DCH_ERROR value marking a ResourceExhausted status raised by the read
+/// buffer budget, whose message names only sizes and is safe to show.
+pub const DCH_ERROR_READ_BUFFER_BUDGET: &str = "read_buffer_budget";
 
 use serde::{Deserialize, Serialize};
 

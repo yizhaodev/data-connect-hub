@@ -253,3 +253,43 @@ ALTER ROLE dch_reader SET statement_timeout = '5min';
 ```
 
 The role-level `statement_timeout` above does not govern DCH sessions — the connector sends its own `statement_timeout` on every connection, which takes precedence. To allow longer queries through Data Connect Hub, set `requestTimeout: 5m` on the `postgres` connector entry as shown in [Configure the limits](#configure-the-limits).
+
+# 6. S3 Parquet read memory
+
+Parquet cannot be streamed byte by byte: the `s3` connector reads the footer and then fetches one whole row group at a time, buffering every column chunk of that row group before it decodes the first batch. While it decodes, each column also holds about one decompressed page and its dictionary, regardless of how well the data compressed. Each Parquet read in progress therefore holds about one row group plus its decoding state. Concurrent reads add up, so without a cap enough of them exhaust the Flight memory limit and the pod is OOM killed.
+
+Flight splits the memory available to S3 Parquet reads into three limits. Of the Flight container's memory limit, 64 MiB (or half of a limit under 128 MiB) is left for the service itself; the rest is split as follows:
+
+| Limit | Default | Covers |
+|-------|---------|--------|
+| Read buffer budget | Half of the rest (224 MiB at the default 512Mi limit) | Fetched column chunks and the memory needed to decode them |
+| Metadata budget | An eighth of the rest (56 MiB at 512Mi) | Parsed file footers, which stay in memory for a whole read |
+| Read slots | One per 8 MiB of what the two budgets leave, at least 4 (21 at 512Mi) | Decoded batches and their encoded copies while Flight sends them |
+
+All S3 Parquet reads of one Flight pod share these limits; CSV, JSONL, JSON and binary reads are not counted. To raise them, raise the memory limit through `spec.flightService.resources` on the DataConnectService CR. Without a container limit, Flight takes half of the node's memory, at most 2 GiB, as the memory to split, and logs a warning recommending a container limit.
+
+How a read uses them:
+
+- **Row groups.** Before fetching a row group, a read reserves its compressed size plus a decoding allowance of each column's uncompressed size, at most 2 MiB per column. When the file has a page index and a column has larger pages, the allowance is its dictionary plus its largest page instead. Once the column chunks are fetched, the read checks the page headers. When a page is larger than its allowance, the read gives back the fetched data and its reservation, waits for a reservation that covers the largest pages, and fetches the row group again; this covers files without a page index and pages that compress far better than the rest of their column. It releases the reservation once the row group has been decoded.
+- **Row groups larger than the budget.** When the file has a page index (its offset index), such a row group is read a range of rows at a time, fetching only the pages that hold those rows. Adjacent pages are fetched in one request, up to 4 MiB. Without a page index a row group cannot be split, and the read is refused.
+- **Read slots.** Reading a schema takes a slot, which the read that follows in the same request keeps; a read holds its slot until the client finishes or cancels the stream.
+- **Batches.** Rows per batch are lowered for wide rows so a decoded batch stays near 4 MiB; `batch_size` is an upper bound. With a page index, the widest page among the rows of a batch sets its size; without one, the column averages do. Columns of strings or binary values are decoded in eighths of a batch, which are then joined into batches of about 4 MiB, so a few very large values among many small ones do not make one oversized batch. An eighth made up only of very large values is sent whole and can be larger than 4 MiB. Batches are joined within a row group or row range only, and dictionary-typed columns are hydrated before they are measured, since Flight sends them hydrated.
+- **Arrow types.** A column stored with an Arrow dictionary type, at the top level or inside a list, list view, map or struct, is reported in schemas (`GetFlightInfo`, `GetTables`) and sent with its value type. Flight writes every buffer a `string_view` or `binary_view` column refers to, and all the values of a `list_view` column, into each message it cuts a batch into. View columns refer to whole decoded pages, so a batch is copied into its own buffers when it uses less than half of the bytes it refers to. Batches with view or list view columns, at the top level or in a struct, are joined only up to one Flight message (2 MiB), and one decoded larger is cut into parts of at most one message, each copied into its own buffers, so each value is sent about once. A row larger than one message cannot be cut and is sent as one message of its own size. Views inside lists or maps are not compacted, so Flight can send their pages once per message.
+- **Metadata.** Before parsing a footer, a read reserves five times its size on disk from the metadata budget, and resizes the reservation to the parsed size afterwards. One file may hold at most a quarter of the metadata budget (14 MiB at 512Mi); a larger footer is refused before it is parsed. Very many row groups or columns cause this. Before fetching a page index, a read reserves about three times its size on disk. A page index that only sharpens the estimates is skipped when the reservation does not fit at once; a read that needs the page index to read a row group in parts refuses a footer and index larger than one file's share, and otherwise drops its parsed footer, waits for the reservation and reads the footer again.
+- **Footer.** A request normally reads the footer once: the schema read that precedes a read is reused for it. A read that needs the page index and finds no room for it in the metadata budget drops its parsed footer, waits, and reads the footer again, as described under Metadata.
+
+When a read cannot proceed:
+
+- When a budget or every read slot is in use, the read waits for another read to release its share. It waits up to the connector's `readTimeout` (30 seconds by default), then fails with gRPC `RESOURCE_EXHAUSTED` and a message saying the service has too many concurrent reads. Retrying later can succeed. Listing tables with schemas fails the same way rather than returning empty schemas.
+- When the file can never fit (a row group larger than the budget without a page index, a single page of every column larger than the budget, or a footer larger than one file's share of the metadata budget, together with the page index when a row group needs reading in parts), the read fails with `RESOURCE_EXHAUSTED` and a message naming the sizes and what to change. Retrying cannot succeed. Pages larger than their allowance are found only once their row group is fetched, so such a read can fail after it has returned the rows of earlier row groups. Reading the schema of a file whose footer is too large fails the same way; listing tables with schemas lists that file with an empty schema.
+
+Writers often default to large row groups (for example, `pyarrow.parquet.write_table` writes up to 1,048,576 rows per row group), so a file with up to a million rows is often a single row group. For files that many clients read at once, smaller row groups (for example 64 to 128 MiB) let more reads run at the same time within the same memory. For files with very large row groups, write a page index (`write_page_index=True` in pyarrow; Spark and parquet-rs write one by default) so they can be read in parts.
+
+In standalone TOML configurations, these keys under `[query]` override the defaults:
+
+| Key | Effect |
+|-----|--------|
+| `read_buffer_budget_bytes` | Sets the read buffer budget in bytes, at least 1 MiB. The memory to split still follows the container limit or node memory; only when Flight finds neither is it taken as twice this value. `0` disables all three limits. |
+| `max_concurrent_parquet_reads` | Sets the number of read slots. `0` removes the cap and keeps the budget. |
+
+The `dch_read_buffer_*` metrics report the budgets, reservations, waits and refusals, and `dch_flight_batch_bytes` the size of each batch sent. See [Flight service metrics](metrics.md#s3-parquet-read-buffer).

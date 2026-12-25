@@ -90,7 +90,7 @@ sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sq
 libsqlite3-sys = "=0.39.0"
 async-trait = "0.1"
 async-stream = "0.3"
-bytes = "1.0"
+bytes = "1.9"
 config = "0.15"
 # default-features = false drops "ring". rustls-tls builds its config with
 # ClientConfig::builder(), which resolves the process-default provider

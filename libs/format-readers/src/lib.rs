@@ -1,3 +1,4 @@
+mod coalesce;
 mod csv;
 mod json;
 mod jsonl;
@@ -9,11 +10,13 @@ use commons::api::errors::ConnectorError;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
+pub use coalesce::{JoinBatches, coalesce_batches, hydrated_schema};
 pub use csv::{read_csv_batches_bytes, read_csv_batches_from, read_csv_schema_bytes, read_csv_schema_from};
 pub use json::{read_json_batches, read_json_schema};
 pub use jsonl::{read_jsonl_batches_bytes, read_jsonl_batches_from, read_jsonl_schema_bytes, read_jsonl_schema_from};
 pub use parquet::{
-    read_parquet_batches_bytes, read_parquet_batches_from, read_parquet_schema_bytes, read_parquet_schema_from,
+    ParquetSlice, load_parquet_metadata, map_parquet_error, read_parquet_batches_bytes, read_parquet_batches_from,
+    read_parquet_schema_bytes, read_parquet_schema_from, read_parquet_slices,
 };
 
 /// How much of a reader to pull before inferring a schema. Only the streaming

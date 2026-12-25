@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod config;
 pub mod http;
+pub mod memory_budget;
 #[cfg(feature = "reqwest")]
 pub mod tls;
 

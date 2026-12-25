@@ -2,7 +2,7 @@ use actix_web::web::{JsonConfig, PathConfig, QueryConfig};
 use actix_web::{HttpResponse, ResponseError, http::StatusCode};
 use commons::api::errors::{ConnectorError, MetaStoreError};
 use commons::api::errors::{CreateSecretErrorKind, SecretStoreError};
-use commons::api::{DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
+use commons::api::{DCH_ERROR_READ_BUFFER_BUDGET, DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
 use kube_utils::auth::AuthError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -130,6 +130,7 @@ impl From<ConnectorError> for RestErrorResponse {
                 413,
                 "The response exceeds the configured limit".to_string(),
             ),
+            ConnectorError::ResourceExhausted(message) => ("resource_exhausted", 429, message.clone()),
         };
         RestErrorResponse {
             code: code.to_string(),
@@ -221,6 +222,10 @@ impl From<tonic::Status> for RestErrorResponse {
                         413,
                         "The response exceeds the configured limit".to_string(),
                     )
+                } else if is_read_buffer_budget(&status) {
+                    // Names only sizes and the budget, and says whether a
+                    // retry can help.
+                    ("resource_exhausted", 429, status.message().to_string())
                 } else {
                     ("resource_exhausted", 429, "The request was rate-limited".to_string())
                 }
@@ -244,8 +249,16 @@ impl From<tonic::Status> for RestErrorResponse {
     }
 }
 
+fn dch_error(status: &tonic::Status) -> Option<&str> {
+    status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok())
+}
+
 fn is_binary_download_limit(status: &tonic::Status) -> bool {
-    status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok()) == Some(DCH_ERROR_RESPONSE_TOO_LARGE)
+    dch_error(status) == Some(DCH_ERROR_RESPONSE_TOO_LARGE)
+}
+
+fn is_read_buffer_budget(status: &tonic::Status) -> bool {
+    dch_error(status) == Some(DCH_ERROR_READ_BUFFER_BUDGET)
 }
 
 fn extraction_error(code: &str, err: actix_web::Error) -> actix_web::Error {
@@ -467,6 +480,33 @@ mod tests {
         assert_eq!(response.code, "resource_exhausted");
         assert_eq!(response.status, 429);
         assert_eq!(response.message, "The request was rate-limited");
+    }
+
+    #[test]
+    fn read_buffer_budget_flight_status_keeps_its_message() {
+        let message = "timed out after 30s waiting for one of 32 concurrent read slots; too many concurrent reads";
+        let mut status = tonic::Status::resource_exhausted(message);
+        status.metadata_mut().insert(
+            X_DCH_ERROR,
+            tonic::metadata::MetadataValue::from_static(DCH_ERROR_READ_BUFFER_BUDGET),
+        );
+        let response = RestErrorResponse::from(status);
+        assert_eq!(response.code, "resource_exhausted");
+        assert_eq!(response.status, 429);
+        assert_eq!(response.message, message);
+    }
+
+    #[test]
+    fn connector_resource_exhaustion_maps_to_429_with_its_message() {
+        let response = RestErrorResponse::from(ConnectorError::ResourceExhausted(
+            "timed out after 30s waiting for 12 MiB of the read buffer budget; too many concurrent reads".to_string(),
+        ));
+        assert_eq!(response.code, "resource_exhausted");
+        assert_eq!(response.status, 429);
+        assert_eq!(
+            response.message,
+            "timed out after 30s waiting for 12 MiB of the read buffer budget; too many concurrent reads"
+        );
     }
 
     #[test]

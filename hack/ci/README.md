@@ -11,6 +11,7 @@ Shared variables and helpers live in `lib.sh`; every namespace below is a
 | `deploy-dch.sh` | Stage 2: build images, load them into Kind, install the platform Auth CRD and CR, deploy DCH and the tenant datasources. |
 | `run-tests.sh` | Stage 3: generate the e2e env config and run the e2e suite. |
 | `run-disabled-connector-test.sh` | Verify CRUD and ingestion behavior for a disabled connector. |
+| `run-read-budget-test.sh` | Lower the Flight memory limit and verify S3 Parquet reads stay within the read buffer budget, metadata budget and read slots derived from it. |
 | `lib.sh` | Shared variables and helpers; sourced by the other scripts. |
 
 ## Namespace layout

@@ -148,6 +148,12 @@ idle_secs = 30
 [query]
 batch_size = 512
 max_rows = 1000000
+# Bytes concurrent S3 Parquet reads may reserve at once. Unset = half of the
+# container memory limit less 64 MiB; 0 = unlimited
+# read_buffer_budget_bytes = 234881024
+# S3 Parquet reads that may stream at once. Unset = one per 8 MiB left after
+# the read buffer and metadata budgets; 0 = no cap
+# max_concurrent_parquet_reads = 21
 
 [global-connection-types]
 tenant-ids = ["default"]

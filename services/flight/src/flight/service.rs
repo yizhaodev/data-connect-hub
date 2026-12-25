@@ -535,7 +535,11 @@ impl DataIngestionService {
         };
         let flight_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
-            .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
+            .build(
+                stream
+                    .inspect_ok(move |batch| metrics::observe_batch_bytes(operation, batch.get_array_memory_size()))
+                    .map_err(|e| FlightError::ExternalError(Box::new(e))),
+            )
             .map_err(|e| match e {
                 FlightError::ExternalError(inner) => match inner.downcast::<ConnectorError>() {
                     Ok(ce) => map_connector_error(*ce),
@@ -596,7 +600,7 @@ impl FlightSqlService for DataIngestionService {
         query: CommandGetSqlInfo,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_SQL_INFO);
+        let guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_SQL_INFO);
         let started = Instant::now();
         let context = AuditContext::from_request(&request);
         let mut audit = self.pending_do_get_audit(OPERATION_SQL_INFO, context.clone(), started);
@@ -610,7 +614,7 @@ impl FlightSqlService for DataIngestionService {
             Ok(_) => audit.transfer_to_stream(),
             Err(status) => audit.complete(Some(status)),
         }
-        result
+        result.map(|response| response.map(|stream| guard.hold_until_done(stream)))
     }
 
     async fn get_flight_info_tables(
@@ -634,7 +638,7 @@ impl FlightSqlService for DataIngestionService {
         query: CommandGetTables,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_TABLES);
+        let guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_TABLES);
         let started = Instant::now();
         let context = AuditContext::from_request(&request);
         let mut audit = self.pending_do_get_audit(OPERATION_TABLES, context.clone(), started);
@@ -650,7 +654,7 @@ impl FlightSqlService for DataIngestionService {
             Ok(_) => audit.transfer_to_stream(),
             Err(status) => audit.complete(Some(status)),
         }
-        result
+        result.map(|response| response.map(|stream| guard.hold_until_done(stream)))
     }
 
     async fn get_flight_info_statement(
@@ -674,7 +678,7 @@ impl FlightSqlService for DataIngestionService {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_STATEMENT);
+        let guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_STATEMENT);
         let started = Instant::now();
         let mut context = AuditContext::from_request(&request);
         context.query = String::from_utf8(ticket.statement_handle.to_vec())
@@ -694,7 +698,7 @@ impl FlightSqlService for DataIngestionService {
             Ok(_) => audit.transfer_to_stream(),
             Err(status) => audit.complete(Some(status)),
         }
-        result
+        result.map(|response| response.map(|stream| guard.hold_until_done(stream)))
     }
 
     async fn get_flight_info_fallback(
@@ -719,7 +723,7 @@ impl FlightSqlService for DataIngestionService {
         request: Request<Ticket>,
         message: arrow_flight::sql::Any,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_BINARY);
+        let guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_BINARY);
         let started = Instant::now();
         let is_download = message.type_url == DOWNLOAD_TYPE_URL;
         let mut context = AuditContext::from_request(&request);
@@ -741,7 +745,7 @@ impl FlightSqlService for DataIngestionService {
             Ok(_) => audit.transfer_to_stream(),
             Err(status) => audit.complete(Some(status)),
         }
-        result
+        result.map(|response| response.map(|stream| guard.hold_until_done(stream)))
     }
 }
 

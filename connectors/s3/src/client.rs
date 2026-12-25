@@ -136,12 +136,72 @@ impl S3Client {
 
     /// Reads a byte range in full. Parquet needs the bytes in hand rather
     /// than as a stream, since it seeks around the file.
+    ///
+    /// A bounded range must come back at exactly its length, and a suffix at
+    /// most its length (the object may be shorter). Callers size memory
+    /// reservations by the request, so a store that ignores `Range` and sends
+    /// the whole object must fail rather than buffer it.
     pub async fn get_range(&self, key: &str, range: ByteRange) -> Result<bytes::Bytes, ConnectorError> {
-        let response = self.get(key, Some(range)).await?;
-        response.bytes().await.map_err(|e| {
+        let mut response = self.get(key, Some(range)).await?;
+        let limit = range.length();
+        let too_long = |received: u64| {
+            tracing::error!(
+                path = key,
+                ?range,
+                received,
+                "S3 returned more bytes than the requested range"
+            );
+            ConnectorError::IOError(format!(
+                "'{key}' returned more data than the requested byte range; the S3 endpoint may not support range requests"
+            ))
+        };
+        if let (Some(limit), Some(length)) = (limit, response.content_length())
+            && length > limit
+        {
+            return Err(too_long(length));
+        }
+        if let Some(served) = content_range(&response)
+            && !range.matches(served)
+        {
+            tracing::error!(
+                path = key,
+                ?range,
+                ?served,
+                "S3 returned a different byte range than requested"
+            );
+            return Err(ConnectorError::IOError(format!(
+                "'{key}' returned a different byte range than requested"
+            )));
+        }
+
+        // `Response::bytes` keeps every chunk and then copies them into one
+        // buffer, so a row-group-sized range briefly costs twice its size.
+        let mut body = bytes::BytesMut::with_capacity(limit.unwrap_or(0) as usize);
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
             tracing::error!(path = key, error = %e, "failed to read the S3 response body");
             ConnectorError::IOError(format!("Failed to read '{key}'"))
-        })
+        })? {
+            let received = (body.len() + chunk.len()) as u64;
+            if limit.is_some_and(|limit| received > limit) {
+                return Err(too_long(received));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        if let ByteRange::Offset { end: Some(_), .. } = range
+            && Some(body.len() as u64) != limit
+        {
+            tracing::error!(
+                path = key,
+                ?range,
+                received = body.len(),
+                "S3 returned fewer bytes than the requested range"
+            );
+            return Err(ConnectorError::IOError(format!(
+                "'{key}' returned less data than the requested byte range"
+            )));
+        }
+        Ok(body.freeze())
     }
 
     /// Confirms the credentials are accepted and the bucket is reachable,
@@ -333,13 +393,44 @@ pub enum ByteRange {
     Suffix(u64),
 }
 
+/// The `Content-Range` of a `206` response: the first and last byte served
+/// and the object length, when the server states it.
+fn content_range(response: &reqwest::Response) -> Option<(u64, u64, Option<u64>)> {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let value = response.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()))
+}
+
 impl ByteRange {
     pub fn new(start: u64, end: Option<u64>) -> Self {
         Self::Offset { start, end }
     }
 
+    /// Whether a `206` serving bytes `first..=last` of an object of `total`
+    /// bytes answers this range. A server may end a range early at the end
+    /// of the object; the body length checks catch a short read.
+    fn matches(self, (first, last, total): (u64, u64, Option<u64>)) -> bool {
+        match self {
+            Self::Offset { start, end } => first == start && end.is_none_or(|end| last <= end),
+            Self::Suffix(_) => total.is_none_or(|total| last + 1 == total),
+        }
+    }
+
     pub fn suffix(length: u64) -> Self {
         Self::Suffix(length)
+    }
+
+    /// `None` for an open-ended range, whose length depends on the object.
+    pub fn length(self) -> Option<u64> {
+        match self {
+            Self::Suffix(length) => Some(length),
+            Self::Offset { start, end: Some(end) } => Some(end.saturating_sub(start).saturating_add(1)),
+            Self::Offset { end: None, .. } => None,
+        }
     }
 
     fn to_header(self) -> String {
@@ -516,6 +607,69 @@ mod tests {
         client_with_read_timeout(addr, Duration::from_secs(5))
     }
 
+    /// Sends `chunks` with chunked transfer encoding, so the client learns
+    /// the body length only by reading it.
+    async fn spawn_chunked_server(chunks: &'static [&'static str]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let mut response =
+                String::from("HTTP/1.1 206 Partial Content\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+            for chunk in chunks {
+                response.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            response.push_str("0\r\n\r\n");
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    /// Answers once with `206` and the given `Content-Range`.
+    async fn spawn_partial_server(content_range: &'static str, body: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: {content_range}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn get_range_checks_the_served_content_range() {
+        let cases = [
+            (ByteRange::new(10, Some(14)), "bytes 10-14/100", true),
+            (ByteRange::new(10, Some(14)), "bytes 0-4/100", false),
+            (ByteRange::suffix(5), "bytes 95-99/100", true),
+            (ByteRange::suffix(5), "bytes 0-4/100", false),
+            (ByteRange::suffix(5), "bytes 95-99/*", true),
+        ];
+        for (range, content_range, ok) in cases {
+            let addr = spawn_partial_server(content_range, "abcde").await;
+            let result = client_for(addr).get_range("data/a.parquet", range).await;
+            match (ok, result) {
+                (true, Ok(body)) => assert_eq!(&body[..], b"abcde"),
+                (false, Err(error)) => assert!(
+                    error
+                        .message()
+                        .contains("returned a different byte range than requested"),
+                    "{}",
+                    error.message()
+                ),
+                (_, result) => panic!("{range:?} served as {content_range}: {result:?}"),
+            }
+        }
+    }
+
     async fn spawn_slow_stream_server() -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -595,6 +749,111 @@ mod tests {
             .unwrap();
         let body = stream.try_collect::<Vec<_>>().await.unwrap().concat();
         assert_eq!(body, b"chunkchunkchunkchunkchunk");
+    }
+
+    #[tokio::test]
+    async fn get_range_assembles_a_body_sent_in_several_chunks() {
+        let addr = spawn_slow_stream_server().await;
+        let body = client_for(addr)
+            .get_range("data/a.parquet", ByteRange::new(0, Some(24)))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"chunkchunkchunkchunkchunk");
+    }
+
+    #[tokio::test]
+    async fn get_range_rejects_a_body_longer_than_the_requested_range() {
+        let stub = spawn_stub(vec![(200, "the whole object")]).await;
+        let error = client_for(stub.addr)
+            .get_range("data/a.parquet", ByteRange::new(0, Some(2)))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectorError::IOError(_)), "{error:?}");
+        assert!(
+            error.message().contains("may not support range requests"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_range_rejects_an_overlong_chunked_body() {
+        let addr = spawn_chunked_server(&["abc", "defgh"]).await;
+        let error = client_for(addr)
+            .get_range("data/a.parquet", ByteRange::new(0, Some(3)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("may not support range requests"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_range_reads_a_chunked_body_of_the_requested_length() {
+        let addr = spawn_chunked_server(&["abc", "de"]).await;
+        let body = client_for(addr)
+            .get_range("data/a.parquet", ByteRange::new(10, Some(14)))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"abcde");
+    }
+
+    #[tokio::test]
+    async fn get_range_rejects_a_short_bounded_range() {
+        let stub = spawn_stub(vec![(206, "ab")]).await;
+        let error = client_for(stub.addr)
+            .get_range("data/a.parquet", ByteRange::new(0, Some(4)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("less data than the requested byte range"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_range_accepts_a_suffix_longer_than_the_object() {
+        let stub = spawn_stub(vec![(206, "tiny")]).await;
+        let body = client_for(stub.addr)
+            .get_range("data/a.parquet", ByteRange::suffix(65536))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"tiny");
+    }
+
+    #[tokio::test]
+    async fn get_range_rejects_a_suffix_longer_than_requested() {
+        let stub = spawn_stub(vec![(200, "the whole object")]).await;
+        let error = client_for(stub.addr)
+            .get_range("data/a.parquet", ByteRange::suffix(8))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("may not support range requests"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_range_reads_an_open_ended_range() {
+        let stub = spawn_stub(vec![(206, "payload")]).await;
+        let body = client_for(stub.addr)
+            .get_range("data/a.parquet", ByteRange::new(3, None))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"payload");
+    }
+
+    #[test]
+    fn byte_range_length() {
+        assert_eq!(ByteRange::new(5, Some(9)).length(), Some(5));
+        assert_eq!(ByteRange::new(5, Some(5)).length(), Some(1));
+        assert_eq!(ByteRange::new(5, None).length(), None);
+        assert_eq!(ByteRange::suffix(8).length(), Some(8));
     }
 
     #[tokio::test]

@@ -1,12 +1,14 @@
 use anyhow::Result;
 use clap::Parser;
 use commons::utils::audit::AuditConfig;
+use commons::utils::memory_budget::MemoryBudget;
 use commons::utils::{TraceConfig, init_tracing_json, log_trace_exporter};
 #[cfg(feature = "elasticsearch")]
 use elasticsearch_connector::ElasticsearchConnector;
 use flight_service::flight::DataIngestionService;
 use flight_service::flight::registry::ConnectorsRegistry;
 use flight_service::utils::ServerConfig;
+use flight_service::utils::memory::{MemoryLimit, memory_limit};
 use flight_service::{CommandLineArgs, configure_metrics, configure_tls, load_config, start_server};
 use kube_utils::secrets::KubeSecretStore;
 #[cfg(feature = "milvus")]
@@ -28,8 +30,46 @@ use uri_connector::UriConnector;
 /// SERVICE_NAME identifies this service in exported traces.
 const SERVICE_NAME: &str = "dch-flight-service";
 
+fn read_buffer_budget(config: &ServerConfig) -> Option<Arc<MemoryBudget>> {
+    let limit = memory_limit();
+    let memory_limit_bytes = limit.map(MemoryLimit::bytes);
+    let Some(memory) = config.query.read_memory(limit) else {
+        tracing::warn!(
+            memory_limit_bytes,
+            "S3 Parquet read buffer budget disabled; concurrent Parquet reads can exhaust memory"
+        );
+        return None;
+    };
+    let source = match (config.query.read_buffer_budget_bytes, limit) {
+        (Some(_), _) => "configured",
+        (None, Some(MemoryLimit::Host(_))) => "host",
+        (None, _) => "container",
+    };
+    let budget = MemoryBudget::new(memory.budget_bytes).with_metadata_budget(memory.metadata_bytes);
+    let budget = match memory.max_reads {
+        Some(reads) => budget.with_max_reads(reads),
+        None => budget,
+    };
+    tracing::info!(
+        budget_bytes = budget.bytes(),
+        metadata_budget_bytes = budget.metadata_bytes(),
+        memory_limit_bytes,
+        source,
+        max_reads = memory.max_reads,
+        "S3 Parquet read buffer budget set"
+    );
+    if source == "host" {
+        tracing::warn!(
+            budget_bytes = budget.bytes(),
+            "no container memory limit found; the S3 Parquet read buffer budget is a share of host memory, \
+             set a container memory limit or query.read_buffer_budget_bytes"
+        );
+    }
+    Some(Arc::new(budget))
+}
+
 #[allow(unused_variables)]
-fn build_connectors_registry(config: &ServerConfig) -> ConnectorsRegistry {
+fn build_connectors_registry(config: &ServerConfig, read_budget: Option<Arc<MemoryBudget>>) -> ConnectorsRegistry {
     let cache = &config.ingestion_cache_pools;
     let connectors = &config.connectors;
     let cache_ttl = Duration::from_secs(cache.ttl_secs);
@@ -59,7 +99,11 @@ fn build_connectors_registry(config: &ServerConfig) -> ConnectorsRegistry {
     {
         let s3 = connectors.s3();
         if s3.enabled {
-            registry = registry.with_connector(Arc::new(S3Connector::new(cache_ttl, cache_idle, cache_cap, s3)));
+            let mut connector = S3Connector::new(cache_ttl, cache_idle, cache_cap, s3);
+            if let Some(budget) = read_budget {
+                connector = connector.with_read_budget(budget);
+            }
+            registry = registry.with_connector(Arc::new(connector));
         }
     }
 
@@ -129,7 +173,7 @@ async fn main() -> Result<()> {
     let (builder, tls_acceptor) = configure_tls(builder, &config.tls).await?;
     configure_metrics(&config)?;
 
-    let connectors_registry = Arc::new(build_connectors_registry(&config));
+    let connectors_registry = Arc::new(build_connectors_registry(&config, read_buffer_budget(&config)));
     let secret_store = Arc::new(KubeSecretStore::try_default().await?);
     let query_options = commons::api::connector::QueryOptions {
         batch_size: config.query.batch_size,
@@ -213,7 +257,7 @@ enabled = false
             .build()
             .unwrap();
         let connectors: ConnectorsConfig = config.try_deserialize().unwrap();
-        let registry = build_connectors_registry(&server_config(connectors));
+        let registry = build_connectors_registry(&server_config(connectors), None);
 
         assert_eq!(registry_names(&registry), HashSet::from(["postgres".to_string()]));
     }
@@ -228,7 +272,7 @@ enabled = false
             "custom": {"read_timeout_secs": 300}
         }))
         .unwrap();
-        let registry = build_connectors_registry(&server_config(connectors));
+        let registry = build_connectors_registry(&server_config(connectors), None);
         let mut providers: Vec<String> = registry
             .get_supported_connectors()
             .into_iter()
@@ -268,7 +312,7 @@ enabled = false
             .build()
             .unwrap();
         let connectors: ConnectorsConfig = config.try_deserialize().unwrap();
-        let registry = build_connectors_registry(&server_config(connectors));
+        let registry = build_connectors_registry(&server_config(connectors), None);
 
         assert_eq!(
             registry_names(&registry),

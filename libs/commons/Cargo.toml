@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+bytes = { workspace = true }
+metrics = { workspace = true }
 futures = { workspace = true }
 arrow = { workspace = true }
 arrow-cast = { workspace = true }
@@ -27,6 +29,7 @@ opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 reqwest = { workspace = true, optional = true }
 url = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [features]
 reqwest = ["dep:reqwest"]

@@ -10,12 +10,13 @@ use commons::api::connector::{BinaryQuery, CredentialsResolver};
 use commons::api::connector::{DataReader, FlightConnector, Query, QueryOptions, QueryOutput, TableInfo};
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
+use commons::utils::memory_budget::{MemoryBudget, ReadSlot};
 use format_readers::FileFormat;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use moka::future::Cache;
 
 use crate::client::{S3Client, S3ClientConfig, region_from_endpoint};
-use crate::reader::S3AsyncFileReader;
+use crate::reader::{Footer, FooterError, S3AsyncFileReader};
 use crate::signing::Credentials;
 
 const KEY_BUCKET: &str = "AWS_S3_BUCKET";
@@ -29,6 +30,7 @@ const KEY_CA_CERT: &str = "AWS_S3_CA_CERT";
 pub struct S3Connector {
     clients: Cache<String, Arc<S3Client>>,
     config: ConnectorConfig,
+    read_budget: Option<Arc<MemoryBudget>>,
 }
 
 impl S3Connector {
@@ -40,7 +42,14 @@ impl S3Connector {
                 .max_capacity(cache_max_capacity)
                 .build(),
             config,
+            read_budget: None,
         }
+    }
+
+    /// Caps the bytes that concurrent Parquet reads may buffer at once.
+    pub fn with_read_budget(mut self, budget: Arc<MemoryBudget>) -> Self {
+        self.read_budget = Some(budget);
+        self
     }
 
     pub async fn insert_client(&self, connection_id: &str, client: Arc<S3Client>) {
@@ -157,7 +166,9 @@ impl FlightConnector for S3Connector {
             client,
             format_hint,
             config: self.config.clone(),
+            read_budget: self.read_budget.clone(),
             json_cache: Mutex::new(None),
+            parquet_cache: Mutex::new(None),
         }))
     }
 }
@@ -166,7 +177,20 @@ pub struct S3Reader {
     client: Arc<S3Client>,
     format_hint: Option<String>,
     config: ConnectorConfig,
+    read_budget: Option<Arc<MemoryBudget>>,
     json_cache: Mutex<Option<(String, Vec<u8>)>>,
+    /// The footer read for `schema`, kept for the `read_tabular` that
+    /// follows it in the same request so the footer is fetched once.
+    parquet_cache: Mutex<Option<CachedFooter>>,
+}
+
+/// A parsed footer and the read slot it was read under. The slot stays with
+/// the footer so that footers waiting for a read are bounded by the slots,
+/// and the read that follows takes both over.
+struct CachedFooter {
+    path: String,
+    footer: Footer,
+    slot: Option<ReadSlot>,
 }
 
 impl S3Reader {
@@ -175,7 +199,9 @@ impl S3Reader {
             client,
             format_hint,
             config,
+            read_budget: None,
             json_cache: Mutex::new(None),
+            parquet_cache: Mutex::new(None),
         }
     }
 
@@ -185,7 +211,82 @@ impl S3Reader {
 
     /// Parquet seeks rather than streams, so it reads through ranged GETs.
     fn parquet_reader(&self, path: &str) -> S3AsyncFileReader {
-        S3AsyncFileReader::new(self.client.clone(), path.to_string())
+        let reader = S3AsyncFileReader::new(self.client.clone(), path.to_string());
+        match &self.read_budget {
+            // A read waiting for budget makes no I/O progress, so it gets the
+            // same allowance as a stalled S3 response.
+            Some(budget) => reader.with_budget(budget.clone(), self.config.read_timeout()),
+            None => reader,
+        }
+    }
+
+    async fn begin_read(&self) -> Result<Option<ReadSlot>, ConnectorError> {
+        match &self.read_budget {
+            Some(budget) => Ok(Some(budget.begin_read(self.config.read_timeout()).await?)),
+            None => Ok(None),
+        }
+    }
+
+    fn take_cached_footer(&self) -> Option<CachedFooter> {
+        self.parquet_cache.lock().ok().and_then(|mut cache| cache.take())
+    }
+
+    /// Reading a footer takes a read slot, kept with the footer for the read
+    /// that follows. A footer too large for the metadata budget is refused
+    /// before it is parsed.
+    async fn parquet_schema(&self, path: &str) -> Result<Schema, FooterError> {
+        // Holding an earlier footer's slot while waiting for another would
+        // let concurrent listings each hold one and wait on the rest.
+        drop(self.take_cached_footer());
+        let slot = self.begin_read().await.map_err(FooterError::Failed)?;
+        let footer = self.parquet_reader(path).load_footer().await?;
+        let schema = format_readers::hydrated_schema(footer.metadata().schema());
+        if let Ok(mut cache) = self.parquet_cache.lock() {
+            *cache = Some(CachedFooter {
+                path: path.to_owned(),
+                footer,
+                slot,
+            });
+        }
+        Ok(schema)
+    }
+
+    /// The schema a listing reports for `path`: empty for a file that cannot
+    /// be read, but an error when the service is too busy to tell, since an
+    /// empty schema would pass that off as the file's.
+    async fn listed_schema(&self, path: &str) -> Result<Schema, ConnectorError> {
+        let result = match self.detect_format(path)? {
+            FileFormat::Parquet => self.parquet_schema(path).await,
+            _ => self
+                .schema(path)
+                .await
+                .map(|query| query.schema.as_ref().clone())
+                .map_err(FooterError::Failed),
+        };
+        // Nothing reads after a listing, so the footer and its read slot are
+        // released now rather than with the reader.
+        drop(self.take_cached_footer());
+        match result {
+            Ok(schema) => Ok(schema),
+            Err(FooterError::Failed(e @ ConnectorError::ResourceExhausted(_))) => Err(e),
+            Err(FooterError::TooLarge(e) | FooterError::Failed(e)) => {
+                tracing::warn!(path, error = %e, "failed to read schema");
+                Ok(Schema::empty())
+            },
+        }
+    }
+
+    async fn read_parquet(&self, path: &str, batch_size: usize) -> QueryOutput {
+        let (slot, footer) = match self.take_cached_footer().filter(|cached| cached.path == path) {
+            Some(cached) => (cached.slot, Some(cached.footer)),
+            None => (self.begin_read().await?, None),
+        };
+        let stream = self.parquet_reader(path).read_batches(footer, batch_size).await?;
+        // Decoding holds memory the byte budget cannot see, so the slot stays
+        // taken until the caller finishes or drops the stream.
+        Ok(Box::pin(stream.inspect(move |_| {
+            let _slot = &slot;
+        })))
     }
 }
 
@@ -200,7 +301,7 @@ impl DataReader for S3Reader {
         let format = self.detect_format(query)?;
 
         let schema = match format {
-            FileFormat::Parquet => format_readers::read_parquet_schema_from(self.parquet_reader(query)).await?,
+            FileFormat::Parquet => self.parquet_schema(query).await.map_err(ConnectorError::from)?,
             FileFormat::Csv => format_readers::read_csv_schema_from(self.client.get_stream(query).await?).await?,
             FileFormat::JsonLines => {
                 format_readers::read_jsonl_schema_from(self.client.get_stream(query).await?).await?
@@ -224,9 +325,7 @@ impl DataReader for S3Reader {
         let batch_size = options.batch_size;
 
         match format {
-            FileFormat::Parquet => {
-                format_readers::read_parquet_batches_from(self.parquet_reader(&view.query), batch_size).await
-            },
+            FileFormat::Parquet => self.read_parquet(&view.query, batch_size).await,
             FileFormat::Csv => {
                 let stream = self.client.get_stream(&view.query).await?;
                 format_readers::read_csv_batches_from(stream, &view.schema, batch_size).await
@@ -343,13 +442,7 @@ impl DataReader for S3Reader {
 
             let is_json = matches!(self.detect_format(path), Ok(FileFormat::Json));
             let table_schema = if include_schema && !is_json {
-                match self.schema(path).await {
-                    Ok(state) => state.schema.as_ref().clone(),
-                    Err(e) => {
-                        tracing::warn!(path, error = %e, "failed to read schema");
-                        Schema::empty()
-                    },
-                }
+                self.listed_schema(path).await?
             } else {
                 Schema::empty()
             };
@@ -1029,5 +1122,464 @@ mod tests {
     fn test_sql_like_combined() {
         assert!(!sql_like_match("data/cities.parquet", "%/_.parquet"));
         assert!(sql_like_match("data/x.parquet", "%/_.parquet"));
+    }
+
+    fn parquet_object(rows: usize) -> Vec<u8> {
+        parquet_object_with_row_groups(rows, rows.max(1))
+    }
+
+    fn parquet_object_with_row_groups(rows: usize, row_group_rows: usize) -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let names: Vec<String> = (0..rows).map(|i| format!("name-{i}-{}", "x".repeat(i % 97))).collect();
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(arrow::array::StringArray::from(names))]).unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(row_group_rows))
+            .build();
+        let mut buffer = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut buffer, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        buffer
+    }
+
+    async fn budgeted_parquet_reader(rows: usize, budget: &Arc<MemoryBudget>) -> S3Reader {
+        budgeted_reader_over(object("data/a.parquet", parquet_object(rows)), budget).await
+    }
+
+    async fn budgeted_reader_over(objects: HashMap<String, Vec<u8>>, budget: &Arc<MemoryBudget>) -> S3Reader {
+        let config = ConnectorConfig {
+            read_timeout_secs: 1,
+            ..ConnectorConfig::default()
+        };
+        let mut reader = reader_over(objects, config).await;
+        reader.read_budget = Some(budget.clone());
+        reader
+    }
+
+    #[tokio::test]
+    async fn a_parquet_read_holds_its_read_slot_until_the_stream_is_dropped() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let reader = budgeted_parquet_reader(1_000, &budget).await;
+        let query = reader.schema("data/a.parquet").await.unwrap();
+
+        let first = reader
+            .read_tabular(query.clone(), &QueryOptions::default())
+            .await
+            .unwrap();
+        let error = reader
+            .read_tabular(query.clone(), &QueryOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, ConnectorError::ResourceExhausted(_)), "{error:?}");
+        assert!(error.message().contains("concurrent read slots"), "{}", error.message());
+
+        drop(first);
+        let batches: Vec<RecordBatch> = reader
+            .read_tabular(query, &QueryOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_parquet_file_lists_its_schema_but_refuses_a_read() {
+        let budget = Arc::new(MemoryBudget::new(128 * 1024).with_max_reads(1));
+        let reader = budgeted_parquet_reader(8_000, &budget).await;
+
+        let query = reader.schema("data/a.parquet").await.unwrap();
+        assert_eq!(query.schema.fields().len(), 1);
+
+        for _ in 0..2 {
+            let error = reader
+                .read_tabular(query.clone(), &QueryOptions::default())
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                error.message().contains("more than the 128 KiB read buffer budget"),
+                "{}",
+                error.message()
+            );
+        }
+        assert_eq!(budget.available_bytes(), budget.bytes());
+    }
+
+    #[tokio::test]
+    async fn a_parquet_schema_read_waits_for_a_read_slot() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let reader = budgeted_parquet_reader(1_000, &budget).await;
+        let query = reader.schema("data/a.parquet").await.unwrap();
+        let _streaming = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+
+        let error = reader.schema("data/a.parquet").await.err().unwrap();
+
+        assert!(error.message().contains("concurrent read slots"), "{}", error.message());
+    }
+
+    /// An empty schema would pass a busy service off as the file's schema.
+    #[tokio::test]
+    async fn listing_tables_with_schemas_reports_a_busy_service() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let reader = budgeted_parquet_reader(1_000, &budget).await;
+        let query = reader.schema("data/a.parquet").await.unwrap();
+        let _streaming = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+
+        let error = reader.list_tables(None, true).await.err().unwrap();
+        assert!(matches!(error, ConnectorError::ResourceExhausted(_)), "{error:?}");
+
+        let tables = reader.list_tables(None, false).await.unwrap();
+        assert_eq!(tables.len(), 1, "listing without schemas needs no read slot");
+    }
+
+    /// A footer waiting for its read would otherwise sit outside the slot
+    /// limit, so any number of requests could each hold one.
+    #[tokio::test]
+    async fn a_schema_read_keeps_its_read_slot_for_the_read_that_follows() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let first = budgeted_parquet_reader(1_000, &budget).await;
+        let second = budgeted_parquet_reader(1_000, &budget).await;
+
+        let query = first.schema("data/a.parquet").await.unwrap();
+        let error = second.schema("data/a.parquet").await.err().unwrap();
+        assert!(error.message().contains("concurrent read slots"), "{}", error.message());
+
+        let batches: Vec<RecordBatch> = first
+            .read_tabular(query, &QueryOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_000);
+        second.schema("data/a.parquet").await.unwrap();
+
+        drop(second);
+        first.schema("data/a.parquet").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_schema_read_of_another_path_releases_the_kept_slot_first() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let mut objects = object("data/a.parquet", parquet_object(100));
+        objects.insert("data/b.parquet".to_string(), parquet_object(200));
+        let reader = budgeted_reader_over(objects, &budget).await;
+
+        reader.schema("data/a.parquet").await.unwrap();
+        let query = reader.schema("data/b.parquet").await.unwrap();
+
+        let batches: Vec<RecordBatch> = reader
+            .read_tabular(query, &QueryOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 200);
+    }
+
+    #[tokio::test]
+    async fn listing_tables_with_schemas_holds_one_read_slot_at_a_time() {
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024).with_max_reads(1));
+        let mut objects = object("data/a.parquet", parquet_object(100));
+        objects.insert("data/b.parquet".to_string(), parquet_object(200));
+        let reader = budgeted_reader_over(objects, &budget).await;
+        let other = budgeted_parquet_reader(10, &budget).await;
+
+        let tables = reader.list_tables(None, true).await.unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|table| table.table_schema.fields().len() == 1));
+        other.schema("data/a.parquet").await.unwrap();
+    }
+
+    /// A footer too large to parse fails the schema read without holding a
+    /// read slot, and a listing reports the file with an empty schema rather
+    /// than failing, since waiting cannot make it fit.
+    #[tokio::test]
+    async fn a_footer_too_large_for_the_metadata_budget_is_refused_and_listed_empty() {
+        let data = parquet_object_with_row_groups(20_000, 10);
+        let budget = Arc::new(
+            MemoryBudget::new(64 * 1024 * 1024)
+                .with_max_reads(1)
+                .with_metadata_budget(256 * 1024),
+        );
+        let mut objects = object("data/a.parquet", data);
+        objects.insert("data/b.parquet".to_string(), parquet_object(10));
+        let reader = budgeted_reader_over(objects, &budget).await;
+        let other = budgeted_parquet_reader(10, &budget).await;
+
+        let error = reader.schema("data/a.parquet").await.err().unwrap();
+        assert!(matches!(error, ConnectorError::ResourceExhausted(_)), "{error:?}");
+        assert!(
+            error.message().starts_with("parsing the Parquet footer needs"),
+            "{}",
+            error.message()
+        );
+        other.schema("data/a.parquet").await.unwrap();
+        drop(other);
+
+        let tables = reader.list_tables(None, true).await.unwrap();
+        let schemas: Vec<(String, usize)> = tables
+            .iter()
+            .map(|table| (table.table_name.clone(), table.table_schema.fields().len()))
+            .collect();
+        assert_eq!(
+            schemas,
+            vec![("data/a.parquet".to_string(), 0), ("data/b.parquet".to_string(), 1)]
+        );
+        assert_eq!(budget.available_metadata_bytes(), budget.metadata_bytes());
+    }
+
+    struct Sent {
+        bytes: usize,
+        messages: usize,
+        /// The memory of the batches Flight was given, as the Flight service
+        /// measures them.
+        measured: usize,
+        batches: Vec<RecordBatch>,
+    }
+
+    /// Encodes a read the way the Flight service does and decodes it the way
+    /// a client does.
+    async fn through_flight(reader: &S3Reader, path: &str) -> Sent {
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::encode::FlightDataEncoderBuilder;
+        use arrow_flight::error::FlightError;
+        let query = reader.schema(path).await.unwrap();
+        let stream = reader
+            .read_tabular(query.clone(), &QueryOptions::default())
+            .await
+            .unwrap();
+        let measured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = measured.clone();
+        let stream = stream.inspect_ok(move |batch| {
+            counter.fetch_add(batch.get_array_memory_size(), std::sync::atomic::Ordering::Relaxed);
+        });
+        let messages: Vec<arrow_flight::FlightData> = FlightDataEncoderBuilder::new()
+            .with_schema(query.schema.clone())
+            .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
+            .try_collect()
+            .await
+            .unwrap();
+        let bytes = messages.iter().map(|m| m.data_header.len() + m.data_body.len()).sum();
+        let count = messages.len();
+        let batches =
+            FlightRecordBatchStream::new_from_flight_data(futures::stream::iter(messages.into_iter().map(Ok)))
+                .try_collect()
+                .await
+                .unwrap();
+        Sent {
+            bytes,
+            messages: count,
+            measured: measured.load(std::sync::atomic::Ordering::Relaxed),
+            batches,
+        }
+    }
+
+    fn write_object(batch: &RecordBatch, props: parquet::file::properties::WriterProperties) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        buffer
+    }
+
+    /// Flight refuses batches whose schema differs from the one the read
+    /// reports, so dictionary columns, hydrated before they are measured,
+    /// must be reported hydrated, nested ones included.
+    #[tokio::test]
+    async fn dictionary_columns_read_through_flight() {
+        use arrow::array::builder::{
+            GenericListViewBuilder, ListBuilder, MapBuilder, StringBuilder, StringDictionaryBuilder,
+        };
+        use arrow::array::{StructArray, as_string_array};
+        use arrow::datatypes::Int32Type;
+        let rows = 64;
+        let wide = "x".repeat(4096);
+        let mut plain = StringDictionaryBuilder::<Int32Type>::new();
+        let mut list = ListBuilder::new(StringDictionaryBuilder::<Int32Type>::new());
+        let mut view = GenericListViewBuilder::<i32, _>::new(StringDictionaryBuilder::<Int32Type>::new());
+        let mut map = MapBuilder::new(None, StringBuilder::new(), StringDictionaryBuilder::<Int32Type>::new());
+        let mut inner = StringDictionaryBuilder::<Int32Type>::new();
+        for row in 0..rows {
+            if row % 5 == 0 {
+                plain.append_null();
+            } else {
+                plain.append_value(&wide);
+            }
+            list.values().append_value(&wide);
+            list.append(true);
+            view.values().append_value(&wide);
+            view.append(true);
+            map.keys().append_value(format!("k{row}"));
+            map.values().append_value(&wide);
+            map.append(true).unwrap();
+            inner.append_value(&wide);
+        }
+        let inner = Arc::new(inner.finish()) as arrow::array::ArrayRef;
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("inner", inner.data_type().clone(), false)),
+            inner,
+        )]);
+        let batch = RecordBatch::try_from_iter([
+            ("plain", Arc::new(plain.finish()) as arrow::array::ArrayRef),
+            ("list", Arc::new(list.finish())),
+            ("view", Arc::new(view.finish())),
+            ("map", Arc::new(map.finish())),
+            ("nested", Arc::new(nested)),
+        ])
+        .unwrap();
+        let data = write_object(&batch, Default::default());
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+        let reader = budgeted_reader_over(object("data/a.parquet", data), &budget).await;
+
+        let query = reader.schema("data/a.parquet").await.unwrap();
+        assert!(
+            !format!("{:?}", query.schema).contains("Dictionary"),
+            "{:?}",
+            query.schema
+        );
+        let batches = through_flight(&reader, "data/a.parquet").await.batches;
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        let plain: Vec<Option<String>> = batches
+            .iter()
+            .flat_map(|batch| {
+                as_string_array(batch.column(0))
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(plain.iter().filter(|value| value.is_none()).count(), rows.div_ceil(5));
+        assert!(plain.iter().flatten().all(|value| *value == wide));
+        assert_eq!(budget.available_bytes(), budget.bytes());
+    }
+
+    /// Views decoded from one large page each refer to the whole page.
+    /// Flight slices a batch by its buffer size and writes every referenced
+    /// buffer into each slice, so uncompacted views would send the page many
+    /// times over.
+    #[tokio::test]
+    async fn view_columns_are_sent_about_once_through_flight() {
+        use arrow::array::{AsArray, StringViewArray};
+        let rows = 512;
+        let width = 32 * 1024;
+        let wide = "x".repeat(width);
+        let views = StringViewArray::from_iter_values((0..rows).map(|row| format!("{row:05}{}", &wide[5..])));
+        let batch = RecordBatch::try_from_iter([("payload", Arc::new(views) as arrow::array::ArrayRef)]).unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+            .set_data_page_size_limit(64 * 1024 * 1024)
+            .build();
+        let data = write_object(&batch, props);
+        let budget = Arc::new(MemoryBudget::new(128 * 1024 * 1024));
+        let reader = budgeted_reader_over(object("data/a.parquet", data), &budget).await;
+
+        let Sent {
+            bytes: sent,
+            measured,
+            batches,
+            ..
+        } = through_flight(&reader, "data/a.parquet").await;
+
+        let values: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_string_view()
+                    .iter()
+                    .map(|v| v.unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(values.len(), rows);
+        assert!(
+            values
+                .iter()
+                .enumerate()
+                .all(|(row, value)| value.starts_with(&format!("{row:05}")))
+        );
+        assert!(
+            sent < rows * width * 3 / 2,
+            "{sent} bytes sent for {} bytes of values",
+            rows * width
+        );
+        assert!(
+            measured < rows * width * 2,
+            "{measured} bytes measured for {} bytes of values",
+            rows * width
+        );
+        assert_eq!(budget.available_bytes(), budget.bytes());
+    }
+
+    /// A short view column beside wide values in plain strings or a list
+    /// view: a batch cut to fit a message must be copied, since a slice of
+    /// the wide column reports its whole buffer and Flight writes the whole
+    /// values of a list view into each slice.
+    #[tokio::test]
+    async fn a_short_view_column_beside_wide_values_is_sent_in_few_messages() {
+        use arrow::array::builder::{GenericListViewBuilder, StringBuilder};
+        use arrow::array::{ArrayRef, StringArray, StringViewArray};
+        let rows = 512;
+        let even = vec![6000; rows];
+        let skewed: Vec<usize> = (0..rows).map(|row| if row < 64 { 48 * 1024 } else { 16 }).collect();
+        for (widths, list_view) in [(&even, false), (&even, true), (&skewed, false), (&skewed, true)] {
+            let values = || {
+                widths
+                    .iter()
+                    .enumerate()
+                    .map(|(row, width)| format!("{row:05}{}", "p".repeat(width - 5)))
+            };
+            let payload: ArrayRef = if list_view {
+                let mut list = GenericListViewBuilder::<i32, _>::new(StringBuilder::new());
+                for value in values() {
+                    list.values().append_value(value);
+                    list.append(true);
+                }
+                Arc::new(list.finish())
+            } else {
+                Arc::new(StringArray::from_iter_values(values()))
+            };
+            let batch = RecordBatch::try_from_iter([
+                ("payload", payload),
+                (
+                    "flag",
+                    Arc::new(StringViewArray::from_iter_values(widths.iter().map(|_| "f"))) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let logical: usize = widths.iter().sum();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build();
+            let budget = Arc::new(MemoryBudget::new(128 * 1024 * 1024));
+            let reader = budgeted_reader_over(object("data/a.parquet", write_object(&batch, props)), &budget).await;
+
+            let sent = through_flight(&reader, "data/a.parquet").await;
+
+            let received = arrow::compute::concat_batches(&sent.batches[0].schema(), &sent.batches).unwrap();
+            assert_eq!(received.num_rows(), rows);
+            assert_eq!(
+                received.column(0).as_ref(),
+                batch.column(0).as_ref(),
+                "list view: {list_view}"
+            );
+            let case = format!("list view: {list_view}, widest {}", widths[0]);
+            assert!(
+                sent.bytes < logical * 3 / 2,
+                "{case}: {} bytes for {logical}",
+                sent.bytes
+            );
+            assert!(sent.messages <= 8, "{case}: {} messages", sent.messages);
+            assert_eq!(budget.available_bytes(), budget.bytes());
+        }
     }
 }

@@ -3,13 +3,16 @@ use std::sync::Arc;
 
 use arrow::datatypes::Schema;
 use bytes::Bytes;
-use commons::api::connector::QueryOutput;
+use commons::api::connector::{OutputStream, QueryOutput};
 use commons::api::errors::ConnectorError;
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataSuffixFetch, ParquetRecordBatchStreamBuilder};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
+
+use crate::coalesce::{JoinBatches, coalesce_batches};
 
 /// Random access over a Parquet file already held in memory.
 ///
@@ -17,6 +20,7 @@ use parquet::file::metadata::ParquetMetaData;
 /// chunks, so unlike CSV and JSON Lines it cannot be fed from a byte stream.
 /// This supplies the same `AsyncFileReader` interface as the `opendal` reader
 /// below, over a buffer, so the in-memory path needs no object-storage stack.
+#[derive(Clone)]
 struct BytesAsyncReader {
     data: Bytes,
 }
@@ -68,7 +72,7 @@ impl MetadataSuffixFetch for &mut BytesAsyncReader {
     }
 }
 
-fn map_parquet_error(e: ParquetError, context: &str) -> ConnectorError {
+pub fn map_parquet_error(e: ParquetError, context: &str) -> ConnectorError {
     // Parquet reads through an `AsyncFileReader`, so a storage failure reaches
     // here wrapped as `External`. Unwrapping it keeps the actionable S3
     // message instead of reporting every refusal as a generic IO error.
@@ -130,6 +134,65 @@ async fn parquet_batches<R: AsyncFileReader + Unpin + Send + 'static>(reader: R,
     })))
 }
 
+/// Read the footer through `reader` once, so the schema and later reads can
+/// share it rather than each fetching it again.
+pub async fn load_parquet_metadata<R: AsyncFileReader>(reader: &mut R) -> Result<ArrowReaderMetadata, ConnectorError> {
+    ArrowReaderMetadata::load_async(reader, ArrowReaderOptions::new())
+        .await
+        .map_err(|e| map_parquet_error(e, "Failed to read Parquet metadata"))
+}
+
+/// One row group, or a range of its rows, decoded in batches of `batch_size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetSlice {
+    pub row_group: usize,
+    pub rows: Option<Range<usize>>,
+    pub batch_size: usize,
+}
+
+/// Decode `slices` in order, each through its own Parquet stream. Parquet
+/// buffers every selected page of a row group before decoding it, so a
+/// slice is the unit of memory: a row range fetches only the pages holding
+/// those rows when the metadata carries an offset index.
+///
+/// With `join`, each slice's batches are joined on their own. A batch may
+/// still refer to the fetched pages, as view arrays do, so a batch carried
+/// over into the next slice would hold one slice's memory while the next
+/// is fetched.
+pub fn read_parquet_slices<R>(
+    reader: R,
+    metadata: ArrowReaderMetadata,
+    slices: Vec<ParquetSlice>,
+    join: Option<JoinBatches>,
+) -> OutputStream
+where
+    R: AsyncFileReader + Clone + Unpin + Send + 'static,
+{
+    let stream = futures::stream::iter(slices)
+        .map(move |slice| {
+            let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader.clone(), metadata.clone())
+                .with_row_groups(vec![slice.row_group])
+                .with_batch_size(slice.batch_size);
+            if let Some(rows) = slice.rows {
+                let total = metadata.metadata().row_group(slice.row_group).num_rows().max(0) as usize;
+                builder =
+                    builder.with_row_selection(RowSelection::from_consecutive_ranges(std::iter::once(rows), total));
+            }
+            builder
+                .build()
+                .map(|stream| {
+                    let stream: OutputStream = Box::pin(stream.map_err(|e| map_parquet_error(e, "Parquet read error")));
+                    match join {
+                        Some(join) => coalesce_batches(stream, join),
+                        None => stream,
+                    }
+                })
+                .map_err(|e| map_parquet_error(e, "Failed to build Parquet reader"))
+        })
+        .try_flatten();
+    Box::pin(stream)
+}
+
 /// The in-memory path has no `opendal` dependency to exercise, so it is
 /// covered separately from the reader-based tests below.
 #[cfg(test)]
@@ -159,6 +222,52 @@ mod bytes_tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         Bytes::from(buf)
+    }
+
+    #[tokio::test]
+    async fn slices_read_their_row_groups_and_row_ranges_in_order() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut buf = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+        for group in 0..3 {
+            let ids: Vec<i32> = (group * 10..group * 10 + 10).collect();
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let mut reader = BytesAsyncReader::new(Bytes::from(buf));
+        let metadata = load_parquet_metadata(&mut reader).await.unwrap();
+
+        let slices = vec![
+            ParquetSlice {
+                row_group: 2,
+                rows: Some(5..8),
+                batch_size: 2,
+            },
+            ParquetSlice {
+                row_group: 0,
+                rows: None,
+                batch_size: 4,
+            },
+        ];
+        let batches: Vec<RecordBatch> = read_parquet_slices(reader, metadata, slices, None)
+            .try_collect()
+            .await
+            .unwrap();
+
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                ids.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![25, 26, 27, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(),
+            vec![2, 1, 4, 4, 2]
+        );
     }
 
     #[tokio::test]

@@ -24,6 +24,10 @@ pub enum ConnectorError {
     UnsupportedOperation(String),
     #[error("Response too large: {0}")]
     ResponseTooLarge(String),
+    /// The service is short of a shared resource, such as read buffer memory,
+    /// to serve the request now.
+    #[error("Resource exhausted: {0}")]
+    ResourceExhausted(String),
 }
 
 impl ConnectorError {
@@ -37,7 +41,8 @@ impl ConnectorError {
             | Self::IOError(m)
             | Self::NotFound(m)
             | Self::UnsupportedOperation(m)
-            | Self::ResponseTooLarge(m) => m,
+            | Self::ResponseTooLarge(m)
+            | Self::ResourceExhausted(m) => m,
             Self::NoDataError => "no data returned",
         }
     }

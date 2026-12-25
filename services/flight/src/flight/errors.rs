@@ -1,5 +1,5 @@
 use commons::api::errors::{ConnectorError, MetaStoreError};
-use commons::api::{DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
+use commons::api::{DCH_ERROR_READ_BUFFER_BUDGET, DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 
@@ -79,12 +79,38 @@ pub(crate) fn map_connector_error(e: ConnectorError) -> Status {
                 .insert(X_DCH_ERROR, MetadataValue::from_static(DCH_ERROR_RESPONSE_TOO_LARGE));
             status
         },
+        // The message names only sizes and the budget, so it is returned to
+        // tell the caller whether retrying later can help.
+        ConnectorError::ResourceExhausted(msg) => {
+            tracing::warn!(error_kind = "resource_exhausted", reason = %msg, "connector resource exhausted");
+            let mut status = Status::resource_exhausted(msg);
+            status
+                .metadata_mut()
+                .insert(X_DCH_ERROR, MetadataValue::from_static(DCH_ERROR_READ_BUFFER_BUDGET));
+            status
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_buffer_exhaustion_maps_to_resource_exhausted_tagged_as_the_budget() {
+        let status = map_connector_error(ConnectorError::ResourceExhausted(
+            "a row group needs 110 MiB of read buffer, more than the 64 MiB read buffer budget".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            "a row group needs 110 MiB of read buffer, more than the 64 MiB read buffer budget"
+        );
+        assert_eq!(
+            status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok()),
+            Some(DCH_ERROR_READ_BUFFER_BUDGET)
+        );
+    }
 
     #[test]
     fn response_too_large_maps_to_resource_exhausted() {
